@@ -32,52 +32,20 @@ STOPWORDS = {
     "ΤΗΣ", "ΤΟΥ", "ΤΩΝ", "ΤΟΥΣ", "ΤΙΣ", "ΜΙΑ", "ΕΝΑ", "ΕΝΑΝ", "ΕΙΝΑΙ", "ΗΤΑΝ",
     "ΟΧΙ", "ΝΑΙ", "ΕΔΩ", "ΕΚΕΙ", "ΤΩΡΑ", "ΜΕΤΑ", "ΠΡΙΝ", "ΜΕΣΑ", "ΕΞΩ", "ΖΩΝΤΑΝΟΣ",
     "ΖΩΝΤΑΝΟ", "ΖΩΝΤΑΝΗ", "ΟΛΑ", "ΟΛΟΙ", "ΟΛΕΣ", "ΠΩΣ", "ΠΟΙΟΣ", "ΠΟΙΑ", "ΠΟΙΟ",
-    "MENTA88", "META88", "GR", "WWW", "HTTP", "HTTPS", "RADIO",
-    "ΔΙΑΓΩΝΙΣΜΟΣ", "ΔΙΑΓΩΝΙΣΜΟ", "ΔΙΑΓΩΝΙΣΜΟΥ",
-    # Known Whisper hallucinations on music / jingles
-    "ΥΠΟΤΙΤΛΟΙ", "AUTHORWAVE", "ΜΟΥΣΙΚΗ", "ΕΥΧΑΡΙΣΤΩ", "ΤΕΛΟΣ",
+    "MENTA", "MENTA88", "META", "META88", "GR", "WWW", "HTTP", "HTTPS", "RADIO",
+    "ΧΡΙΣΤΟΥΓΕΝΝΑ", "ΔΙΑΓΩΝΙΣΜΟΣ", "ΔΙΑΓΩΝΙΣΜΟ", "ΔΙΑΓΩΝΙΣΜΟΥ", "ΤΑΞΙΔΙ"
 }
 
-
-def strip_accents(text: str) -> str:
-    import unicodedata
-    return "".join(c for c in unicodedata.normalize("NFD", text) if unicodedata.category(c) != "Mn")
-
-# Matches only the contest phrase: "λέξη (που) (σε) ταξιδεύει ... είναι <ΛΕΞΗ>".
-# (Generic "λέξη ... είναι" matched ads like "λέξη στο flip.gr είναι εδώ".)
+# Matches "λέξη" followed within 0-25 words by "είναι" or ":" followed by the candidate word.
 MAGIC_PATTERN = re.compile(
-    r"λέξη[\s,.]+(?:που\s+)?(?:σε\s+|σας\s+)?ταξ\w*(?:[\s,.]+\S+){0,6}?[\s,.]+είναι[\s:,.\-…]+"
-    r"(?:η\s+|το\s+|τα\s+|ο\s+|οι\s+)?([α-ωάέήίόύώϊϋΐΰa-zA-Z0-9]+)",
+    r"λέξη\s+(?:(?:\S+\s+){0,25}?)(?:είναι|:)\s+(?:η\s+|το\s+|τα\s+|ο\s+)?([α-ωάέήίόύώϊϋΐΰa-zA-Z]+)",
     re.IGNORECASE,
 )
-
-
-_LOG_CAPTURE: list[str] | None = None
 
 
 def log(msg: str) -> None:
     now_str = datetime.datetime.now(ATHENS_TZ).strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{now_str}] {msg}", flush=True)
-    if _LOG_CAPTURE is not None:
-        _LOG_CAPTURE.append(msg)
-
-
-def notify(word: str, snippet: str, window_label: str, spoken_at: datetime.datetime,
-           attachments: list[str] | None = None) -> str:
-    """Sends the email and returns a one-line status summary (also stored in magic_words.txt)."""
-    global _LOG_CAPTURE
-    _LOG_CAPTURE = []
-    try:
-        send_email_notification(word, snippet, window_label, spoken_at, attachments=attachments)
-    except Exception as exc:
-        log(f"[!] Email crashed: {exc}")
-    finally:
-        lines, _LOG_CAPTURE = _LOG_CAPTURE, None
-    sent = [l for l in lines if "Email notification sent" in l]
-    if sent:
-        return "OK - " + sent[-1].replace("[+] ", "")
-    problems = [l for l in lines if l.startswith("[!]") or "skipping" in l or "NOT found" in l]
-    return "FAILED - " + " | ".join(problems)[-400:] if problems else "FAILED - unknown"
 
 
 def fmt(dt: datetime.datetime) -> str:
@@ -170,8 +138,7 @@ def send_email_notification(word: str, snippet: str, window_label: str, spoken_a
     log("[!] All email attempts failed. Check GMAIL_APP_PASSWORD and the log lines above.")
 
 
-def append_to_magic_words_file(word: str, snippet: str, chunk_name: str, spoken_at: datetime.datetime,
-                               email_status: str = "") -> None:
+def append_to_magic_words_file(word: str, snippet: str, chunk_name: str, spoken_at: datetime.datetime) -> None:
     logged_at = datetime.datetime.now(ATHENS_TZ)
     entry = (
         f"\n[{fmt(spoken_at)}] ΛΕΞΗ: {word}\n"
@@ -179,7 +146,6 @@ def append_to_magic_words_file(word: str, snippet: str, chunk_name: str, spoken_
         f"  - Καταγράφηκε: {fmt(logged_at)}\n"
         f"  - Αρχείο: {chunk_name}\n"
         f"  - Απόσπασμα: \"{snippet.strip()}\"\n"
-        f"  - Email: {email_status}\n"
     )
     with open(MAGIC_WORDS_FILE, "a", encoding="utf-8") as mf:
         mf.write(entry)
@@ -213,7 +179,7 @@ def find_magic(pieces: list[tuple[datetime.datetime, str]]):
     full = " ".join(text for _, text in pieces)
     for match in MAGIC_PATTERN.finditer(full):
         word = match.group(1).upper()
-        if len(word) >= 3 and strip_accents(word) not in STOPWORDS:
+        if len(word) >= 3 and word not in STOPWORDS:
             pos = match.start()
             cursor = 0
             spoken_at = pieces[-1][0]
@@ -302,44 +268,6 @@ def record_chunk(url: str, output_file: str, duration: int = 60) -> bool:
         return False
 
 
-def stream_window_chunks(
-    url: str,
-    end_time: datetime.datetime,
-    chunk_duration: int,
-    audio_queue: queue.Queue,
-) -> None:
-    """Keeps a single HTTP stream open across the whole window and rotates MP3 files without gaps."""
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Referer": "https://menta88.gr/",
-    }
-    while datetime.datetime.now(ATHENS_TZ) < end_time:
-        try:
-            with requests.get(url, headers=headers, stream=True, timeout=15) as r:
-                r.raise_for_status()
-                it = r.iter_content(chunk_size=8192)
-                while datetime.datetime.now(ATHENS_TZ) < end_time:
-                    chunk_start = datetime.datetime.now(ATHENS_TZ)
-                    now_str = chunk_start.strftime("%Y%m%d_%H%M%S")
-                    chunk_path = os.path.join(SAVE_DIR, f"chunk_{now_str}.mp3")
-                    log(f"[*] Εγγραφή chunk ({chunk_duration}s)...")
-                    start_ts = time.time()
-                    with open(chunk_path, "wb") as f:
-                        for data in it:
-                            if data:
-                                f.write(data)
-                            if (time.time() - start_ts >= chunk_duration
-                                    or datetime.datetime.now(ATHENS_TZ) >= end_time):
-                                break
-                    if os.path.exists(chunk_path) and os.path.getsize(chunk_path) > 1024:
-                        audio_queue.put((chunk_path, chunk_start))
-                    else:
-                        break
-        except Exception as exc:
-            log(f"[!] Σφάλμα ροής/εγγραφής: {exc}")
-            time.sleep(3)
-
-
 def get_next_window(now: datetime.datetime) -> tuple[datetime.datetime, datetime.datetime, str]:
     for h in TARGET_HOURS:
         # Έναρξη 10 λεπτά πριν (π.χ. 17:50:00) και λήξη 10 λεπτά μετά (π.χ. 18:10:00)
@@ -382,9 +310,9 @@ def record_single_window(model: WhisperModel, drive, end_time: datetime.datetime
         log("=" * 60)
         if word not in found_words:
             found_words.append(word)
-            status = notify(word, snippet, window_label, spoken_at,
-                            attachments=nearby_recordings(audio_path))
-            append_to_magic_words_file(word, snippet, chunk_name, spoken_at, status)
+            append_to_magic_words_file(word, snippet, chunk_name, spoken_at)
+            send_email_notification(word, snippet, window_label, spoken_at,
+                                    attachments=nearby_recordings(audio_path))
 
     def worker() -> None:
         while True:
@@ -395,23 +323,7 @@ def record_single_window(model: WhisperModel, drive, end_time: datetime.datetime
             audio_path, chunk_start = item
             try:
                 chunk_name = os.path.basename(audio_path)
-                try:
-                    segments, _ = model.transcribe(
-                        audio_path,
-                        language="el",
-                        beam_size=5,
-                        vad_filter=True,
-                        condition_on_previous_text=False,
-                        initial_prompt="Ραδιόφωνο Menta 88, Αθήνα.",
-                    )
-                except TypeError:
-                    segments, _ = model.transcribe(
-                        audio_path,
-                        language="el",
-                        beam_size=5,
-                        condition_on_previous_text=False,
-                        initial_prompt="Ραδιόφωνο Menta 88, Αθήνα.",
-                    )
+                segments, _ = model.transcribe(audio_path, language="el", beam_size=5)
 
                 pieces = []
                 for seg in segments:
@@ -436,7 +348,16 @@ def record_single_window(model: WhisperModel, drive, end_time: datetime.datetime
     t = threading.Thread(target=worker, daemon=True)
     t.start()
 
-    stream_window_chunks(STREAM_URL, end_time, CHUNK_DURATION, audio_queue)
+    while datetime.datetime.now(ATHENS_TZ) < end_time:
+        chunk_start = datetime.datetime.now(ATHENS_TZ)
+        now_str = chunk_start.strftime("%Y%m%d_%H%M%S")
+        chunk_path = os.path.join(SAVE_DIR, f"chunk_{now_str}.mp3")
+        log(f"[*] Εγγραφή chunk ({CHUNK_DURATION}s)...")
+        if record_chunk(STREAM_URL, chunk_path, CHUNK_DURATION):
+            if os.path.exists(chunk_path) and os.path.getsize(chunk_path) > 1024:
+                audio_queue.put((chunk_path, chunk_start))
+        else:
+            time.sleep(3)
 
     log(f"[*] Ολοκλήρωση παραθύρου {window_label}. Αναμονή για τα τελευταία chunks...")
     audio_queue.put(None)
@@ -447,9 +368,9 @@ def record_single_window(model: WhisperModel, drive, end_time: datetime.datetime
         word, snippet, spoken_at = find_magic(all_pieces)
         if word:
             log(f"🎉 ΒΡΕΘΗΚΕ (στο συνολικό κείμενο)! Η λέξη είναι: {word} (~{fmt(spoken_at)}) 🎉")
-            status = notify(word, snippet, window_label, spoken_at,
-                            attachments=nearby_recordings(None))
-            append_to_magic_words_file(word, snippet, "combined_session", spoken_at, status)
+            append_to_magic_words_file(word, snippet, "combined_session", spoken_at)
+            send_email_notification(word, snippet, window_label, spoken_at,
+                                    attachments=nearby_recordings(None))
         else:
             log(f"[-] Δεν εντοπίστηκε η φράση στο παράθυρο {window_label}.")
 
